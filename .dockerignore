@@ -10,3 +10,4 @@ tools
 *.avi
 frontend/node_modules
 frontend/dist
+tests

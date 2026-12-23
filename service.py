@@ -6,6 +6,7 @@ import re
 import ssl
 import subprocess
 import threading
+import time
 from datetime import datetime
 from types import SimpleNamespace
 
@@ -16,6 +17,7 @@ import mqtt_watch
 import processing
 import store
 from ftp_client import FTP_ERRORS, PrinterFTP
+import internal_delete
 from tunnel_client import EXTERNAL, INTERNAL, TUNNEL_ERRORS, PrinterTunnel
 
 log = logging.getLogger("timelapse.service")
@@ -73,12 +75,18 @@ def telegram_config():
 
 SAVED_NAME = re.compile(
     r"^(?P<name>.+)_(?P<d>\d{2})-(?P<m>\d{2})-(?P<y>\d{2})_(?P<result>completed|failed|cancelled)(?:_\d+)?$")
+NEW_NAME = re.compile(
+    r"^(?P<name>.+)_(?P<y>\d{4})-(?P<m>\d{2})-(?P<d>\d{2})_(?P<h>\d{2})-(?P<mi>\d{2})-(?P<s>\d{2})$")
 PRINTER_NAME = re.compile(r"^video_(\d{4})-(\d{2})-(\d{2})_(\d{2})-(\d{2})-(\d{2})")
 
 
 def _describe(stem, mtime):
     """Print name, result and time of a video, worked out from its file name."""
     modified = datetime.fromtimestamp(mtime)
+    m = NEW_NAME.match(stem)
+    if m:
+        y, mo, d, h, mi, s = (m[k] for k in ("y", "m", "d", "h", "mi", "s"))
+        return m["name"], "imported", f"{y}-{mo}-{d}T{h}:{mi}:{s}"
     m = SAVED_NAME.match(stem)
     if m:
         try:
@@ -104,18 +112,16 @@ def index_file(path, printer, print_name=None, result=None, finished_at=None):
 
 
 def remove_leftovers():
-    """Delete half-written files of a download or conversion that a restart interrupted.
+    """Report half-written files of an interrupted download or conversion. Never deletes them.
 
-    Only safe at startup, before any watcher or import runs.
+    The videos folder can be shared with other programs, which may have files with the
+    same endings. So the app only names them in the log; the user decides what to remove.
     """
     for root, _, files in os.walk(store.VIDEOS_DIR):
         for name in files:
             if name.endswith((".part", ".converting.mp4")):
-                try:
-                    os.remove(os.path.join(root, name))
-                    log.info("removed unfinished file %s", name)
-                except OSError as e:
-                    log.warning("could not remove unfinished file %s: %s", name, e)
+                log.warning("unfinished file left in the videos folder (not removed): %s",
+                            os.path.join(root, name))
 
 
 def sync_library():
@@ -166,9 +172,15 @@ def thumbnail(video):
 
 
 def remove_video(video):
+    """Remove a video from the library. The file itself is deleted only if the app saved it.
+
+    The videos folder can be shared with other programs, so files the app did not save stay.
+    """
     source = video_file(video)
-    if source:
+    if source and store.is_app_copy(os.path.abspath(source)):
         os.remove(source)
+    elif source:
+        log.info("file kept (not saved by this app): %s", source)
     thumb = os.path.join(store.THUMBS_DIR, f"{video['id']}.jpg")
     if os.path.exists(thumb):
         os.remove(thumb)
@@ -176,6 +188,32 @@ def remove_video(video):
 
 
 # --- watchers ----------------------------------------------------------------
+
+def write_sidecar(dest, printer_name, video, md5):
+    """Write the print data next to a saved video, as JSON. No serial number, no access code."""
+    info = {
+        "drucker": printer_name,
+        "datei": os.path.basename(dest),
+        "speicher_am_drucker": "intern" if getattr(video, "storage", "") == "internal" else "USB",
+        "pfad_am_drucker": video.path,
+        "groesse": video.size,
+        "md5_am_drucker": md5,
+        "gespeichert_am": datetime.now().isoformat(timespec="seconds"),
+        "druckname": getattr(video, "model_name", None) or None,
+        "dauer_ms": getattr(video, "duration_ms", None),
+        "zeit_am_drucker": getattr(video, "time", None) or None,
+    }
+    side = os.path.splitext(dest)[0] + ".json"
+    tmp = side + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(info, f, indent=2, ensure_ascii=False)
+    os.replace(tmp, side)
+
+
+# Catch-up saves a video only when it is this old and its size did not change in between.
+CATCH_UP_MIN_AGE_SECONDS = 600
+CATCH_UP_STABLE_SECONDS = 30
+
 
 class ManagedWorker(cli.PrinterWorker):
     """The command-line watcher, reading its options from the saved settings."""
@@ -220,24 +258,77 @@ class ManagedWorker(cli.PrinterWorker):
         except TUNNEL_ERRORS as e:
             log.warning("[%s] could not read the print names from the printer: %s", self.label, e)
 
-    def import_storage(self, storage, args, on_saved):
+    def already_saved(self, video):
+        """True if this printer file was saved before and the saved copy is still there."""
+        return bool(video.path) and internal_delete.is_saved(
+            self.label, video.storage or INTERNAL, video.path, video.size)
+
+    def list_internal_unsaved(self):
+        """Internal videos the watcher still has to save. Saved ones are skipped, so none is saved twice."""
+        files = self.list_internal()
+        if files is None:
+            return None
+        return [v for v in files if not self.already_saved(v)]
+
+    def download(self, video, dest):
+        """Download over the file channel and record where the copy is, for later checks.
+
+        Returns True when the file was saved now, False when it was saved before (by the
+        watcher or by catch-up while this one waited for the lock). Nothing is saved twice.
+        """
+        if not video.path:
+            return super().download(video, dest)
+        with internal_delete.printer_lock(self.label):
+            if self.already_saved(video):  # checked again under the lock, against the fresh record
+                log.info("[%s] %s was saved already, not downloaded again", self.label, video.name)
+                return False
+            with self.tunnel() as tunnel:
+                md5, printer_md5 = tunnel.download(video.path, dest, video.size)
+            store.record_copy(self.label, video.storage or INTERNAL, video.path, video.size, printer_md5, dest)
+            write_sidecar(dest, self.label, video, md5)
+        log.info("[%s] downloaded %s over the file channel -> %s", self.label, video.name, dest)
+        return True
+
+    def settled_since(self, videos, since):
+        """Videos finished at or after since, old enough, and not growing any more.
+
+        The printer may still be writing a video right after the print ends, so the size
+        must be the same in two listings a little apart.
+        """
+        now = time.time()
+        candidates = [v for v in videos if (v.time or 0) >= since
+                      and now - (v.time or 0) >= CATCH_UP_MIN_AGE_SECONDS]
+        if not candidates:
+            return []
+        time.sleep(CATCH_UP_STABLE_SECONDS)
+        again = {v.path: v.size for v in (self.list_channel(candidates[0].storage or INTERNAL) or [])}
+        return [v for v in candidates if v.path in again and again[v.path] == v.size]
+
+    def import_storage(self, storage, args, on_saved, since=None):
         """Copy the videos of one storage into the library over the file channel.
 
+        With since (epoch seconds), only videos the printer finished at or after that time.
         Returns False on a problem.
         """
         videos = self.list_channel(storage)
         if not videos:
             return videos is not None
+        if since is not None:
+            videos = self.settled_since(videos, since)
+            if not videos:
+                return True
         downloaded, ok = [], True
         try:
-            with self.tunnel() as tunnel:
+            with internal_delete.printer_lock(self.label), self.tunnel() as tunnel:
                 for video in reversed(videos):  # newest first
-                    dest = os.path.join(self.out_dir, video.name)
+                    if video.size == 0 or self.already_saved(video):
+                        continue  # empty on the printer, or saved before
+                    stem = cli.unique_stem(self.out_dir, cli.video_stem(video, video.stem))
+                    dest = os.path.join(self.out_dir, stem + os.path.splitext(video.name)[1])
                     converted = os.path.splitext(dest)[0] + "_streamable.mp4"
-                    if video.size == 0 or os.path.exists(converted) or (
-                            os.path.exists(dest) and os.path.getsize(dest) == video.size):
-                        continue  # empty on the printer, or already here
-                    tunnel.download(video.path, dest, video.size)
+                    md5, printer_md5 = tunnel.download(video.path, dest, video.size)
+                    store.record_copy(self.label, storage, video.path, video.size, printer_md5, dest)
+                    write_sidecar(dest, self.label, video, md5)
                     log.info("[%s] downloaded %s from the %s storage", self.label, video.name, storage)
                     downloaded.append(dest)
         except TUNNEL_ERRORS as e:
@@ -294,6 +385,40 @@ class Manager:
     def start_all(self):
         for row in store.list_printers():
             self.start_printer(row)
+        threading.Thread(target=self._catch_up_loop, daemon=True, name="catch-up").start()
+
+    def _catch_up_loop(self):
+        """Save finished videos that were missed (app was off, watcher missed the end). First run after 2 minutes, then hourly."""
+        since = store.catch_up_since()
+        time.sleep(120)
+        while True:
+            try:
+                self.catch_up_now(since)
+            except Exception:
+                log.exception("catch-up failed")
+            time.sleep(3600)
+
+    def catch_up_now(self, since):
+        """Copy unsaved finished videos from the internal storage. Skips printers that are printing."""
+        if not store.get_settings()["catch_up"]:
+            return
+        for row in store.list_printers():
+            unit = self.units.get(row["id"])
+            if not unit or row["id"] in self.importing:
+                continue
+            if unit.tracker.state in mqtt_watch.ACTIVE_STATES:
+                log.info("[%s] catch-up later: a print is running", row["name"])
+                continue
+            saved = []
+
+            def on_saved(path, name=row["name"]):
+                index_file(path, name)
+                saved.append(path)
+
+            unit.worker.import_storage(INTERNAL, current_args(), on_saved, since=since)
+            if saved:
+                log.info("[%s] catch-up saved %d video(s)", row["name"], len(saved))
+                store.add_notification("import_finished", row["name"], count=len(saved))
 
     def start_printer(self, row):
         worker = ManagedWorker(row)

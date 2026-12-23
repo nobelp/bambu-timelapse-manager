@@ -103,6 +103,7 @@ export function LanguageSwitch() {
   const { lang, setLang, t } = usePrefs();
   return (
     <div className="seg" role="group" aria-label={t('language')}>
+      <button type="button" aria-pressed={lang === 'de'} onClick={() => setLang('de')}>DE</button>
       <button type="button" aria-pressed={lang === 'en'} onClick={() => setLang('en')}>EN</button>
       <button type="button" aria-pressed={lang === 'he'} lang="he" onClick={() => setLang('he')}>עב</button>
     </div>
@@ -154,7 +155,7 @@ export function formatDuration(seconds) {
 export function formatDate(iso, lang, withSeconds = false) {
   const date = new Date(iso);
   if (Number.isNaN(date.getTime())) return iso;
-  return new Intl.DateTimeFormat(lang === 'he' ? 'he-IL' : 'en-GB', {
+  return new Intl.DateTimeFormat(lang === 'he' ? 'he-IL' : lang === 'de' ? 'de-CH' : 'en-GB', {
     day: 'numeric', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit',
     second: withSeconds ? '2-digit' : undefined,
   }).format(date);

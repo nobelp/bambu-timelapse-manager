@@ -182,6 +182,18 @@ def printer_folder(name):
     return re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", name).strip(". ") or "printer"
 
 
+def file_stem(print_name, timestamp):
+    """The name of a saved video: "<print name>_<YYYY-MM-DD_HH-MM-SS>", time from the printer if known."""
+    return f"{mqtt_watch.clean_print_name(print_name)}_{datetime.fromtimestamp(timestamp):%Y-%m-%d_%H-%M-%S}"
+
+
+def video_stem(video, fallback):
+    """The name for a video found on the printer: its print name and the printer's time when both are known."""
+    if video.model_name and video.time:
+        return file_stem(video.model_name, video.time)
+    return fallback
+
+
 def unique_stem(directory, stem):
     """Add _2, _3, ... when a file with this name (any extension) already exists."""
     candidate, n = stem, 1
@@ -267,6 +279,10 @@ class PrinterWorker(threading.Thread):
     def tunnel(self):
         return PrinterTunnel(self.printer["ip"], self.printer["access_code"])
 
+    def list_internal_unsaved(self):
+        """Like list_internal, but without videos that are already saved (see ManagedWorker)."""
+        return self.list_internal()
+
     def list_internal(self):
         """Timelapses on the printer's internal storage (see list_channel)."""
         return self.list_channel(INTERNAL)
@@ -290,8 +306,10 @@ class PrinterWorker(threading.Thread):
             log.warning("[%s] could not list the printer's %s storage: %s", self.label, storage, e)
             return None
         self.tunnel_ok = True
-        videos = [RemoteFile(f["name"], int(f.get("size") or 0), f["path"]) for f in files
-                  if f["name"].lower().endswith(VIDEO_EXTENSIONS)]
+        videos = [RemoteFile(f["name"], int(f.get("size") or 0), f["path"],
+                             model_name=f.get("model_name") or "", time=int(f.get("time") or 0),
+                             duration_ms=int(f.get("duration_ms") or 0), storage=storage)
+                  for f in files if f["name"].lower().endswith(VIDEO_EXTENSIONS)]
         return sorted(videos, key=lambda v: v.name)
 
     def run(self):
@@ -351,8 +369,7 @@ class PrinterWorker(threading.Thread):
                      self.label, event.kind)
             return
 
-        date = datetime.now().strftime("%d-%m-%y")
-        base_stem = f"{event.print_name}_{date}_{event.kind}"
+        base_stem = file_stem(event.print_name, datetime.now().timestamp())
         set_state(state="working", last_error=None, current_file=base_stem)
 
         result = self.wait_and_fetch(base_stem)
@@ -410,7 +427,7 @@ class PrinterWorker(threading.Thread):
                         log.error("[%s] the printer's file service failed %d times in a row, "
                                   "not trying it again for this print. Last error: %s",
                                   self.label, ftp_failures, e)
-            internal = self.list_internal()
+            internal = self.list_internal_unsaved()
             if internal:
                 candidates += [v for v in internal
                                if v.size > 0 and self.snapshot_internal.get(v.name) != v.size]
@@ -434,10 +451,11 @@ class PrinterWorker(threading.Thread):
                 # finished; otherwise a longer time without growth counts.
                 finished = not newest.path and newest.stem in with_thumbnail
                 if finished or time.monotonic() - stable_since >= NO_THUMBNAIL_GRACE_SECONDS:
-                    stem = unique_stem(self.out_dir, base_stem)
+                    stem = unique_stem(self.out_dir, video_stem(newest, base_stem))
                     dest = os.path.join(self.out_dir, stem + os.path.splitext(newest.name)[1])
                     try:
-                        self.download(newest, dest)
+                        if self.download(newest, dest) is False:
+                            return None  # saved before by another path; nothing new to process
                         return dest, stem
                     except FTP_ERRORS + TUNNEL_ERRORS as e:
                         log.warning("[%s] download of %s failed, will retry: %s",

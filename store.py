@@ -34,6 +34,7 @@ DEFAULT_SETTINGS = {
     "upscale": False,              # --upscale
     "speed": 1.0,                  # --speed
     "keep_after_upload": True,     # --keep-after-upload
+    "catch_up": True,              # save finished videos missed while the app was not running (hourly, not during a print)
     "telegram_bot_token": "",
     "telegram_channel_id": "",
 }
@@ -55,6 +56,10 @@ CREATE INDEX IF NOT EXISTS videos_finished ON videos (finished_at);
 CREATE TABLE IF NOT EXISTS activity (
     id INTEGER PRIMARY KEY, ts TEXT NOT NULL, level TEXT NOT NULL,
     printer TEXT, message TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS printer_copies (
+    id INTEGER PRIMARY KEY, printer TEXT NOT NULL, storage TEXT NOT NULL, printer_path TEXT NOT NULL,
+    printer_size INTEGER NOT NULL, printer_md5 TEXT NOT NULL, local_path TEXT NOT NULL,
+    saved_at TEXT NOT NULL, UNIQUE (printer, storage, printer_path));
 CREATE TABLE IF NOT EXISTS notifications (
     id INTEGER PRIMARY KEY, ts TEXT NOT NULL, kind TEXT NOT NULL,
     printer TEXT, data TEXT NOT NULL, read INTEGER NOT NULL DEFAULT 0);
@@ -241,6 +246,23 @@ def get_settings():
     return settings
 
 
+def catch_up_since():
+    """Epoch seconds from which catch-up saves videos: the first start of the app.
+
+    Videos finished before that are not saved automatically, so a new install does not
+    copy the whole backlog of the printer.
+    """
+    with db() as conn:
+        row = conn.execute("SELECT value FROM settings WHERE key = 'catch_up_since'").fetchone()
+        if row is None:
+            conn.execute("INSERT INTO settings (key, value) VALUES ('catch_up_since', ?)",
+                         (json.dumps(now_iso()),))
+            value = now_iso()
+        else:
+            value = json.loads(row["value"])
+    return datetime.fromisoformat(value).timestamp()
+
+
 def update_settings(changes):
     with db() as conn:
         for key, value in changes.items():
@@ -330,6 +352,36 @@ def get_video(video_id):
 def delete_video(video_id):
     with db() as conn:
         conn.execute("DELETE FROM videos WHERE id = ?", (video_id,))
+
+
+# --- copies of printer files ---------------------------------------------------
+# Where each file from the printer's internal storage was saved, and the MD5 the
+# printer reported for it. Deleting on the printer checks against this record,
+# so it does not rely on file names, which can change.
+
+def record_copy(printer, storage, printer_path, printer_size, printer_md5, local_path):
+    """Record where a printer file was saved. printer_md5 is "" if the printer did not report one."""
+    with db() as conn:
+        conn.execute(
+            "INSERT INTO printer_copies (printer, storage, printer_path, printer_size, printer_md5, local_path, saved_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(printer, storage, printer_path) DO UPDATE SET "
+            "printer_size = excluded.printer_size, printer_md5 = excluded.printer_md5, "
+            "local_path = excluded.local_path, saved_at = excluded.saved_at",
+            (printer, storage, printer_path, printer_size, printer_md5 or "", local_path, now_iso()))
+
+
+def is_app_copy(local_path):
+    """True if the app itself downloaded this local file. Only such files may be deleted."""
+    with db() as conn:
+        row = conn.execute("SELECT 1 FROM printer_copies WHERE local_path = ?", (local_path,)).fetchone()
+    return row is not None
+
+
+def get_copy(printer, storage, printer_path):
+    with db() as conn:
+        row = conn.execute("SELECT * FROM printer_copies WHERE printer = ? AND storage = ? AND printer_path = ?",
+                           (printer, storage, printer_path)).fetchone()
+    return dict(row) if row else None
 
 
 SORTS = {

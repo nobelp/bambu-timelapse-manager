@@ -20,8 +20,10 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from starlette.background import BackgroundTask
 
+import internal_delete
 import service
 import store
+from tunnel_client import TunnelError
 
 log = logging.getLogger("timelapse.web")
 
@@ -308,6 +310,33 @@ def import_printer_videos(printer_id: int, _=Depends(current_user)):
     if not manager.import_all(row):
         raise HTTPException(409, "An import is already running for this printer")
     return {"ok": True}
+
+
+class InternalDeleteBody(BaseModel):
+    count: int
+
+
+@app.get("/api/printers/{printer_id}/internal-delete")
+def internal_delete_preview(printer_id: int, _=Depends(current_user)):
+    """What could be deleted from the printer's internal storage. Deletes nothing."""
+    row = get_printer_or_404(printer_id)
+    try:
+        return internal_delete.preview(row["name"], row["ip"], row["access_code"])
+    except (OSError, EOFError, ValueError, TunnelError) as e:
+        raise HTTPException(502, f"The printer could not be read: {e}")
+
+
+@app.post("/api/printers/{printer_id}/internal-delete")
+def internal_delete_run(printer_id: int, body: InternalDeleteBody, _=Depends(current_user)):
+    """Delete the verified files. body.count must match the current preview."""
+    row = get_printer_or_404(printer_id)
+    try:
+        result = internal_delete.delete_verified(row["name"], row["ip"], row["access_code"], body.count)
+    except internal_delete.CountChanged as e:
+        raise HTTPException(409, str(e))
+    except (OSError, EOFError, ValueError, TunnelError) as e:
+        raise HTTPException(502, f"The printer could not be read: {e}")
+    return result
 
 
 # --- videos ------------------------------------------------------------------

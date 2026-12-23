@@ -1,6 +1,6 @@
-paho-mqtt>=2.0
-python-telegram-bot>=20.0
-tqdm
-fastapi>=0.115
-uvicorn>=0.30
-cryptography>=42
+cryptography==51.0.1
+fastapi==0.168.4
+paho-mqtt==2.2.0
+python-telegram-bot==22.8
+tqdm==4.70.2
+uvicorn==0.58.0

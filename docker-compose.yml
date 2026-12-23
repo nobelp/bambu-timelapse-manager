@@ -1,23 +1,33 @@
+# Example stack for a local machine. Building from source: docker compose up -d --build
+# The stack for the NAS (prebuilt image, absolute paths) is kept outside this repository.
 services:
   timelapse:
     build: .
     container_name: bambu-timelapse
     restart: unless-stopped
+    user: "1000:1000"
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
     environment:
-      # Used for the dates in the file names and in the app.
-      - TZ=Asia/Jerusalem
+      - TZ=UTC
       # Optional: your own key for encrypting the printers' access codes. Without it
       # the app creates a key file in ./data (secret.key). Do not change it later,
       # or the saved access codes can no longer be read.
       # - TLM_SECRET_KEY=write-a-long-random-text-here
     ports:
-      # Open http://localhost:8080 (or http://<this computer's IP>:8080 from another device).
       - "8080:8080"
     volumes:
       # The saved videos, one folder per printer.
       - ./timelapse:/timelapse
       # The app's database (user, printers, options, activity), its key and thumbnails.
       - ./data:/data
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/api/health')"]
       interval: 30s

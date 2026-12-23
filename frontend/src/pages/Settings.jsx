@@ -13,6 +13,8 @@ export function WatchToggles({ settings, set }) {
         label={t('optSaveAll')} hint={t('optSaveAllHint')} flag="--save-all-events" />
       <Toggle checked={settings.delete_from_printer} onChange={set('delete_from_printer')}
         label={t('optDelete')} hint={t('optDeleteHint')} flag="off = --do-not-delete" />
+      <Toggle checked={settings.catch_up} onChange={set('catch_up')}
+        label={t('optCatchUp')} hint={t('optCatchUpHint')} />
       <Toggle checked={settings.convert} onChange={set('convert')}
         label={t('optConvert')} hint={t('optConvertHint')} flag="off = --no-make-streamable" />
     </>

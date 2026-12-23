@@ -26,15 +26,6 @@ Open <http://localhost:8080>. The first time, a setup wizard asks for:
    Settings)
 3. **Saving options**: which prints to save, keep or delete on the printer, convert or not
 
-To use the ready-made image instead of building it, replace `build: .` in
-`docker-compose.yml` with:
-
-```
-image: ghcr.io/zachi40/bambu-timelapse-manager:latest
-```
-
-and start with `docker compose up -d`.
-
 Data is kept in two folders next to `docker-compose.yml`:
 
 | Folder | Content |
@@ -109,3 +100,51 @@ cd frontend && npm install && npm run dev   # UI with live reload, uses the back
 ## License
 
 [MIT](LICENSE)
+
+## Deleting videos from the internal storage
+
+The printer card has a button "Delete saved videos from the printer". It works in three steps:
+
+1. The app lists the internal storage of the printer and checks each video against the saved copy.
+2. It shows how many videos would be deleted, and asks for confirmation with that exact number.
+3. It deletes one video at a time. After each delete it lists the whole internal storage again and
+   checks that exactly that video is gone and that no other file disappeared. If one did, the batch
+   stops at once.
+
+A video is never deleted if the printer did not send a checksum when it was saved, because then its
+copy cannot be verified. Such videos stay on the printer.
+
+Saved videos are named `<print name>_<YYYY-MM-DD_HH-MM-SS>`, with the time from the printer. Existing
+files are never overwritten: a free name with `_2`, `_3` and so on is used instead.
+
+With the option "Catch up missed recordings automatically" (on by default), the app checks the internal
+storage once an hour and saves finished videos it has not saved yet. It never does this during a print,
+and only for videos finished after the app first started, so a new install does not copy the whole
+backlog.
+
+A video is deleted only if all of these are true:
+
+- the app saved it from this printer's internal storage,
+- the printer still lists it with the same path and size,
+- the saved copy is still in the videos folder, with the same size and the same MD5 checksum
+  that the printer reported when the video was saved.
+
+Videos on the USB storage are never deleted by this button. The automatic delete option
+("Delete the video from the printer after it is saved") stays off by default.
+
+## Files next to the videos
+
+For every video the app saves, a JSON file with the same name is written next to it. It holds the
+printer's name, the storage and path on the printer, the size, the MD5 checksum, the save time and,
+when the printer reports them, the print name and the duration. It holds no serial number and no
+access code.
+
+## Shared folders
+
+The videos folder may be shared with other programs. The app does not delete, rename or convert
+any file it did not save itself. Leftover half-written files are only written to the log.
+Removing a video from the library deletes the file only if the app saved it.
+
+## Language
+
+The web app starts in German. English and Hebrew are available with the buttons at the top.
