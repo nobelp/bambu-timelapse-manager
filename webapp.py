@@ -67,9 +67,11 @@ def user_or_setup(request: Request):
     return None
 
 
-def start_session(response: Response, user_id):
+def start_session(response: Response, user_id, request: Request):
+    # Behind an HTTPS proxy the request arrives as http inside; uvicorn then sets the scheme
+    # from X-Forwarded-Proto (see Dockerfile), so the cookie is marked Secure there.
     response.set_cookie(COOKIE, store.create_session(user_id), httponly=True,
-                        samesite="lax", max_age=30 * 86400)
+                        samesite="lax", max_age=30 * 86400, secure=request.url.scheme == "https")
 
 
 def config_printers():
@@ -170,7 +172,7 @@ def setup_defaults():
 
 
 @app.post("/api/setup")
-def setup(body: SetupBody, response: Response):
+def setup(body: SetupBody, response: Response, request: Request):
     if store.has_user():
         raise HTTPException(409, "Setup is already done")
     if len(body.password) < 8:
@@ -187,18 +189,18 @@ def setup(body: SetupBody, response: Response):
             continue
         printer_id = store.add_printer(p.name.strip(), p.ip.strip(), code, from_file.get("serial"), p.model)
         manager.start_printer(store.get_printer(printer_id))
-    start_session(response, user_id)
+    start_session(response, user_id, request)
     log.info("setup finished: user '%s', %d printers", body.username.strip(), len(body.printers))
     return {"ok": True}
 
 
 @app.post("/api/login")
-def login(body: Credentials, response: Response):
+def login(body: Credentials, response: Response, request: Request):
     user_id = store.check_login(body.username.strip(), body.password)
     if not user_id:
         time.sleep(0.7)  # slows down password guessing
         raise HTTPException(401, "Wrong user name or password")
-    start_session(response, user_id)
+    start_session(response, user_id, request)
     return {"ok": True}
 
 
@@ -215,11 +217,11 @@ class PasswordChange(BaseModel):
 
 
 @app.post("/api/account/password")
-def change_password(body: PasswordChange, response: Response, user=Depends(current_user)):
+def change_password(body: PasswordChange, response: Response, request: Request, user=Depends(current_user)):
     if not store.check_login(user["username"], body.current):
         raise HTTPException(422, "The current password is wrong")
     store.set_password(user["id"], body.new)
-    start_session(response, user["id"])
+    start_session(response, user["id"], request)
     return {"ok": True}
 
 

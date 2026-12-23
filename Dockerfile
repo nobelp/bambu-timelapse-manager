@@ -32,4 +32,6 @@ VOLUME ["/timelapse", "/data"]
 EXPOSE 8080
 
 # The web app. The command-line tool is still inside the image: python main.py --help
-CMD ["uvicorn", "webapp:app", "--host", "0.0.0.0", "--port", "8080", "--no-access-log"]
+# Behind the HTTPS reverse proxy (NPM) the forwarded scheme and client address are used
+# (cookies Secure, redirects https). Only the container port is published; trust the proxy header.
+CMD ["uvicorn", "webapp:app", "--host", "0.0.0.0", "--port", "8080", "--no-access-log", "--proxy-headers", "--forwarded-allow-ips", "*"]
