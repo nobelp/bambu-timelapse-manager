@@ -182,9 +182,26 @@ def printer_folder(name):
     return re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", name).strip(". ") or "printer"
 
 
+def print_name_once(name):
+    """"Akari_Kiesel_Akari_Kiesel" -> "Akari_Kiesel": a name written twice in a row, with several words.
+
+    The printer sometimes sends the job name twice. A single repeated word ("Bon_Bon") is kept,
+    because it can be a real name.
+    """
+    parts = name.split("_")
+    half = len(parts) // 2
+    if len(parts) >= 4 and len(parts) % 2 == 0 and parts[:half] == parts[half:]:
+        return "_".join(parts[:half])
+    return name
+
+
 def file_stem(print_name, timestamp):
-    """The name of a saved video: "<print name>_<YYYY-MM-DD_HH-MM-SS>", time from the printer if known."""
-    return f"{mqtt_watch.clean_print_name(print_name)}_{datetime.fromtimestamp(timestamp):%Y-%m-%d_%H-%M-%S}"
+    """The name of a saved video: "<YYYYMMDD>_<print name>", the day from the printer's time.
+
+    A second video of the same print on the same day gets _2, _3 ... (unique_stem), and the
+    exact time stays in the JSON file next to it.
+    """
+    return f"{datetime.fromtimestamp(timestamp):%Y%m%d}_{print_name_once(mqtt_watch.clean_print_name(print_name))}"
 
 
 def video_stem(video, fallback):

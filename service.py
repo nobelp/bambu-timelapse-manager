@@ -75,7 +75,8 @@ def telegram_config():
 
 SAVED_NAME = re.compile(
     r"^(?P<name>.+)_(?P<d>\d{2})-(?P<m>\d{2})-(?P<y>\d{2})_(?P<result>completed|failed|cancelled)(?:_\d+)?$")
-NEW_NAME = re.compile(
+DAY_NAME = re.compile(r"^(?P<d>\d{4})(?P<m>\d{2})(?P<day>\d{2})_(?P<name>.+)$")
+OLD_NAME = re.compile(
     r"^(?P<name>.+)_(?P<y>\d{4})-(?P<m>\d{2})-(?P<d>\d{2})_(?P<h>\d{2})-(?P<mi>\d{2})-(?P<s>\d{2})$")
 PRINTER_NAME = re.compile(r"^video_(\d{4})-(\d{2})-(\d{2})_(\d{2})-(\d{2})-(\d{2})")
 
@@ -83,7 +84,11 @@ PRINTER_NAME = re.compile(r"^video_(\d{4})-(\d{2})-(\d{2})_(\d{2})-(\d{2})-(\d{2
 def _describe(stem, mtime):
     """Print name, result and time of a video, worked out from its file name."""
     modified = datetime.fromtimestamp(mtime)
-    m = NEW_NAME.match(stem)
+    m = DAY_NAME.match(stem)
+    if m:
+        day = modified.replace(year=int(m["d"]), month=int(m["m"]), day=int(m["day"]))
+        return m["name"], "imported", day.isoformat(timespec="seconds")
+    m = OLD_NAME.match(stem)
     if m:
         y, mo, d, h, mi, s = (m[k] for k in ("y", "m", "d", "h", "mi", "s"))
         return m["name"], "imported", f"{y}-{mo}-{d}T{h}:{mi}:{s}"
@@ -101,12 +106,27 @@ def _describe(stem, mtime):
     return stem, "imported", modified.isoformat(timespec="seconds")
 
 
+def read_sidecar(video_path):
+    """The JSON data written next to a video by the app, or None."""
+    side = os.path.splitext(video_path)[0] + ".json"
+    try:
+        with open(side, encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
 def index_file(path, printer, print_name=None, result=None, finished_at=None):
     """Add (or refresh) one video file in the library."""
     rel = os.path.relpath(path, store.VIDEOS_DIR).replace("\\", "/")
     if print_name is None:
         stem = os.path.splitext(os.path.basename(path))[0]
         print_name, result, finished_at = _describe(stem, os.path.getmtime(path))
+        side = read_sidecar(path)
+        if side and isinstance(side.get("zeit_am_drucker"), int):
+            # The exact time from the printer, written next to the video when it was saved.
+            finished_at = datetime.fromtimestamp(side["zeit_am_drucker"]).isoformat(timespec="seconds")
     duration = processing.get_duration(path) if processing.ffmpeg_available() else None
     store.upsert_video(rel, printer, print_name, result, finished_at, os.path.getsize(path), duration)
 
@@ -122,6 +142,73 @@ def remove_leftovers():
             if name.endswith((".part", ".converting.mp4")):
                 log.warning("unfinished file left in the videos folder (not removed): %s",
                             os.path.join(root, name))
+
+
+def migrate_names():
+    """One-time rename of the app's own videos to "<YYYYMMDD>_<print name>".
+
+    Only videos the app saved are touched: the video has a JSON file next to it that
+    records the printer path. The database is copied first, and if that copy fails
+    nothing is renamed. Same day, same name: _2, _3 ..., in order of the printer's time.
+    Returns the number of renamed videos.
+    """
+    plans = []
+    for root, _, files in os.walk(store.VIDEOS_DIR):
+        for name in files:
+            stem, ext = os.path.splitext(name)
+            if ext.lower() not in (".mp4", ".avi"):
+                continue
+            m = OLD_NAME.match(stem)
+            if not m:
+                continue
+            base = os.path.join(root, stem)
+            side = read_sidecar(base + ext)
+            if not side or "pfad_am_drucker" not in side:
+                continue  # not written by the app
+            when = datetime(int(m["y"]), int(m["m"]), int(m["d"]), int(m["h"]), int(m["mi"]), int(m["s"]))
+            plans.append((when, root, stem, m["name"], f"{m['y']}{m['m']}{m['d']}"))
+    if not plans:
+        return 0
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    store.backup_db(os.path.join(store.DATA_DIR, "backup", f"app-before-names-{stamp}.db"))
+    renamed = 0
+    for _, root, old_stem, name, day in sorted(plans, key=lambda p: p[0]):
+        new_stem = cli.unique_stem(root, f"{day}_{cli.print_name_once(mqtt_watch.clean_print_name(name))}")
+        moves = []
+        for suffix in ("", "_streamable"):
+            for ext in (".mp4", ".avi", ".json"):
+                old = os.path.join(root, old_stem + suffix + ext)
+                if not os.path.isfile(old):
+                    continue
+                if suffix and ext == ".avi":
+                    continue
+                new = os.path.join(root, new_stem + suffix + ext)
+                if os.path.exists(new):
+                    raise RuntimeError(f"not renaming {old}: {new} exists")
+                os.rename(old, new)
+                moves.append((old, new))
+        for old, new in moves:
+            if new.endswith(".json"):
+                _rewrite_name(new, old_stem, new_stem)
+        store.move_video_files([(o, n) for o, n in moves if not n.endswith(".json")])
+        renamed += 1
+        log.info("renamed %s -> %s", old_stem, new_stem)
+    return renamed
+
+
+def _rewrite_name(json_path, old_stem, new_stem):
+    """Keep the "datei" field in the JSON file equal to the renamed video."""
+    try:
+        with open(json_path, encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data.get("datei"), str):
+            data["datei"] = data["datei"].replace(old_stem, new_stem, 1)
+        tmp = json_path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2, ensure_ascii=False)
+        os.replace(tmp, json_path)
+    except (OSError, ValueError):
+        log.warning("could not update the file name in %s", json_path)
 
 
 def sync_library():
@@ -222,6 +309,9 @@ class ManagedWorker(cli.PrinterWorker):
         self.ftp_ok = None
         self.videos_on_printer = None
         self.videos_internal = None   # None = this printer has no file channel
+        self.print_tracker = None     # set by Manager.start_printer; used to avoid deleting during a print
+        self.is_connected = lambda: False  # set by Manager.start_printer
+        self._kept_notified = set()   # local paths already reported as kept, so the hourly retry does not repeat
         printer = {k: row[k] for k in ("name", "ip", "access_code", "serial")}
         out_dir = os.path.join(store.VIDEOS_DIR, cli.printer_folder(row["name"]))
         os.makedirs(out_dir, exist_ok=True)
@@ -287,6 +377,8 @@ class ManagedWorker(cli.PrinterWorker):
             store.record_copy(self.label, video.storage or INTERNAL, video.path, video.size, printer_md5, dest)
             write_sidecar(dest, self.label, video, md5)
         log.info("[%s] downloaded %s over the file channel -> %s", self.label, video.name, dest)
+        if (video.storage or INTERNAL) == INTERNAL and store.get_settings()["delete_from_printer"]:
+            self.delete_saved_copy(video.path, dest)
         return True
 
     def settled_since(self, videos, since):
@@ -320,7 +412,7 @@ class ManagedWorker(cli.PrinterWorker):
         downloaded, ok = [], True
         try:
             with internal_delete.printer_lock(self.label), self.tunnel() as tunnel:
-                for video in reversed(videos):  # newest first
+                for video in videos:  # oldest first, so that _2, _3 follow the time of day
                     if video.size == 0 or self.already_saved(video):
                         continue  # empty on the printer, or saved before
                     stem = cli.unique_stem(self.out_dir, cli.video_stem(video, video.stem))
@@ -330,16 +422,77 @@ class ManagedWorker(cli.PrinterWorker):
                     store.record_copy(self.label, storage, video.path, video.size, printer_md5, dest)
                     write_sidecar(dest, self.label, video, md5)
                     log.info("[%s] downloaded %s from the %s storage", self.label, video.name, storage)
-                    downloaded.append(dest)
+                    downloaded.append((dest, video.path))
         except TUNNEL_ERRORS as e:
             log.error("[%s] import from the %s storage stopped: %s", self.label, storage, e)
             ok = False
-        for path in downloaded:
+        for path, _printer_path in downloaded:
             converted = os.path.splitext(path)[0] + "_streamable.mp4"
             saved = processing.process_video(path, converted, args, {}, None)
             if saved:
                 on_saved(saved)
+        # Only after the copies are saved and the lock is free: delete from the internal storage if on.
+        if storage == INTERNAL and store.get_settings()["delete_from_printer"]:
+            for path, printer_path in downloaded:
+                self.delete_saved_copy(printer_path, path)
         return ok
+
+    def delete_saved_copy(self, printer_path, local_path):
+        """Deletes one printer video that this app saved, after the same checks as the manual delete.
+
+        Never while the printer is printing. A refused check leaves the video on the printer
+        and adds a notification, so nothing is lost silently.
+        """
+        tracker = self.print_tracker
+        state = tracker.state if tracker is not None else None
+        if not state:
+            log.info("[%s] printer status not known yet, %s stays on the printer", self.label, local_path)
+            return False
+        if state in mqtt_watch.ACTIVE_STATES:
+            log.info("[%s] printer is printing, %s stays on the printer for now", self.label, local_path)
+            return False
+        if not self.is_connected():
+            log.info("[%s] printer not connected, %s stays on the printer for now", self.label, local_path)
+            return False
+        try:
+            internal_delete.delete_one(self.label, self.printer["ip"], self.printer["access_code"], printer_path)
+            log.info("[%s] %s deleted from the internal storage after saving", self.label, local_path)
+            return True
+        except internal_delete.NotDeletable as e:
+            self._kept(local_path, e.reason, e.name)
+            return False
+        except TUNNEL_ERRORS as e:
+            log.warning("[%s] %s stays on the printer, connection problem: %s", self.label, local_path, e)
+            self._kept(local_path, "connection", local_path)
+            return False
+
+    def _kept(self, local_path, reason, name):
+        """Logs why a saved video stays on the printer; the notification comes once per video."""
+        log.warning("[%s] %s stays on the printer: %s", self.label, local_path, reason)
+        if local_path not in self._kept_notified:
+            self._kept_notified.add(local_path)
+            store.add_notification("internal_delete_kept", self.label, reason=reason, name=name or local_path)
+
+    def retry_internal_deletes(self):
+        """Hourly: delete the saved internal videos that were kept earlier, if the printer is idle now.
+
+        Only files that are listed on the printer and have a verified copy are tried, one by one,
+        through delete_saved_copy (same checks, same print and connection rules).
+        """
+        if not store.get_settings()["delete_from_printer"] or not self.tunnel_ok:
+            return 0
+        try:
+            with internal_delete.printer_lock(self.label), self.tunnel() as tunnel:
+                listed = internal_delete._listing(tunnel)
+        except TUNNEL_ERRORS:
+            return 0
+        deletable, _skipped = internal_delete._check_listing(self.label, listed)
+        done = 0
+        for entry in deletable:
+            copy = store.get_copy(self.label, INTERNAL, entry["path"])
+            if copy and self.delete_saved_copy(entry["path"], copy["local_path"]):
+                done += 1
+        return done
 
     def take_snapshot(self):
         before = self.ftp_ok
@@ -396,7 +549,19 @@ class Manager:
                 self.catch_up_now(since)
             except Exception:
                 log.exception("catch-up failed")
+            try:
+                self.retry_deletes()
+            except Exception:
+                log.exception("retry of deletes failed")
             time.sleep(3600)
+
+    def retry_deletes(self):
+        """Deletes kept videos where the printer is idle now. Skips printers that are importing."""
+        for row in store.list_printers():
+            unit = self.units.get(row["id"])
+            if not unit or row["id"] in self.importing:
+                continue
+            unit.worker.retry_internal_deletes()
 
     def catch_up_now(self, since):
         """Copy unsaved finished videos from the internal storage. Skips printers that are printing."""
@@ -424,6 +589,8 @@ class Manager:
         worker = ManagedWorker(row)
         unit = SimpleNamespace(worker=worker, tracker=mqtt_watch.PrintTracker(), connected=False,
                                was_connected=False, client=None)
+        worker.print_tracker = unit.tracker
+        worker.is_connected = lambda: unit.connected
 
         def on_connection_change(connected):
             # The printer came back (for example after a restart): if its file

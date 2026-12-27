@@ -6,17 +6,20 @@ import { Icon, formatDate } from './ui.jsx';
 const TONES = {
   video_saved: 'ok', file_access_restored: 'ok', import_finished: 'ok',
   print_ended: 'neutral', file_access_backup: 'neutral', video_missing: 'warn', file_access_failed: 'warn', import_failed: 'warn',
+  internal_delete_kept: 'warn',
 };
 
 /** The text of a notification in the current language. */
 export function notificationText(t, n) {
   const data = n.data || {};
-  const vars = { name: data.name ?? '', count: data.count ?? 0, result: data.result ? t(data.result) : '' };
+  const vars = { name: data.name ?? '', count: data.count ?? 0, result: data.result ? t(data.result) : '',
+    reason: data.reason ? t('internalReason_' + data.reason) : '' };
   const key = {
     video_saved: 'notifVideoSaved', print_ended: 'notifPrintEnded', video_missing: 'notifVideoMissing',
     file_access_failed: 'notifFileAccessFailed', file_access_restored: 'notifFileAccessRestored',
     file_access_backup: 'notifFileAccessBackup',
     import_finished: 'notifImportFinished', import_failed: 'notifImportFailed',
+    internal_delete_kept: 'notifInternalDeleteKept',
   }[n.kind];
   return key ? t(key, vars) : n.kind;
 }

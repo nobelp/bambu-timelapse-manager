@@ -3,6 +3,7 @@
 Run from the project folder:  python -m unittest discover -s tests -t . -v
 """
 import hashlib
+import json
 import os
 import shutil
 import sys
@@ -188,6 +189,41 @@ class InternalDeleteTest(unittest.TestCase):
         self.assertEqual(p["skipped"][0]["reason"], "copy_outside_folder")
 
 
+class DeleteOneTest(InternalDeleteTest):
+    """Single-file delete: exactly the named file, checked right before and after."""
+
+    def test_deletes_only_the_named_file(self):
+        self.start({"a.mp4": _file("a.mp4", b"aaaa"), "b.mp4": _file("b.mp4", b"bbbb")})
+        self.save_copy("a.mp4", b"aaaa")
+        self.save_copy("b.mp4", b"bbbb")
+        res = internal_delete.delete_one(PRINTER, IP, ACCESS_CODE, INTERNAL_DIR + "a.mp4", timeout=5)
+        self.assertEqual(res["deleted"], "a.mp4")
+        self.assertEqual(self.printer.deleted_log, [INTERNAL_DIR + "a.mp4"])
+        self.assertIn(INTERNAL_DIR + "b.mp4", self.printer.files)
+
+    def test_refuses_without_a_verified_copy(self):
+        self.start({"a.mp4": _file("a.mp4", b"aaaa")})
+        with self.assertRaises(internal_delete.NotDeletable) as ctx:
+            internal_delete.delete_one(PRINTER, IP, ACCESS_CODE, INTERNAL_DIR + "a.mp4", timeout=5)
+        self.assertEqual(ctx.exception.reason, "no_copy")
+        self.assertEqual(self.printer.deleted_log, [])
+
+    def test_refuses_when_local_copy_differs(self):
+        self.start({"a.mp4": _file("a.mp4", b"aaaa")})
+        self.save_copy("a.mp4", b"aaaa", local_data=b"xxxx")
+        with self.assertRaises(internal_delete.NotDeletable) as ctx:
+            internal_delete.delete_one(PRINTER, IP, ACCESS_CODE, INTERNAL_DIR + "a.mp4", timeout=5)
+        self.assertEqual(ctx.exception.reason, "copy_md5")
+        self.assertEqual(self.printer.deleted_log, [])
+
+    def test_refuses_unknown_path(self):
+        self.start({"a.mp4": _file("a.mp4", b"aaaa")})
+        self.save_copy("a.mp4", b"aaaa")
+        with self.assertRaises(internal_delete.NotDeletable):
+            internal_delete.delete_one(PRINTER, IP, ACCESS_CODE, INTERNAL_DIR + "nope.mp4", timeout=5)
+        self.assertEqual(self.printer.deleted_log, [])
+
+
 class DownloadAndDedupeTest(unittest.TestCase):
     """Downloads are recorded with the printer's checksum, and saved videos are not taken twice."""
 
@@ -259,11 +295,11 @@ class NamingAndOverwriteTest(unittest.TestCase):
     def test_name_is_print_name_and_printer_time(self):
         import main
         when = 1766512800  # 2026-12-23 19:20:00 in UTC; local time is what the app shows
-        expected = main.datetime.fromtimestamp(when).strftime("%Y-%m-%d_%H-%M-%S")
+        expected = main.datetime.fromtimestamp(when).strftime("%Y%m%d")
         from ftp_client import RemoteFile
         video = RemoteFile("video.mp4", 5, INTERNAL_DIR + "video.mp4", model_name="Würfel Test.gcode.3mf",
                            time=when, storage="internal")
-        self.assertEqual(main.video_stem(video, "fallback"), f"Würfel_Test_{expected}")
+        self.assertEqual(main.video_stem(video, "fallback"), f"{expected}_Würfel_Test")
 
     def test_name_falls_back_when_printer_gave_no_data(self):
         import main
@@ -273,7 +309,7 @@ class NamingAndOverwriteTest(unittest.TestCase):
 
     def test_name_removes_forbidden_characters(self):
         import main
-        self.assertEqual(main.file_stem('a/b:c*"d"', 1766512800).split("_20")[0], "b_c__d")
+        self.assertEqual(main.file_stem('a/b:c*"d"', 1766512800).split("_", 1)[1], "b_c__d")
 
     def test_free_name_gets_a_suffix(self):
         import main
@@ -282,8 +318,14 @@ class NamingAndOverwriteTest(unittest.TestCase):
 
     def test_library_reads_the_new_name(self):
         import service
-        name, result, when = service._describe("Würfel_2026-12-23_19-20-00", 0)
-        self.assertEqual((name, result, when), ("Würfel", "imported", "2026-12-23T19:20:00"))
+        name, result, when = service._describe("20261223_Würfel", 0)
+        self.assertEqual((name, result), ("Würfel", "imported"))
+        self.assertTrue(when.startswith("2026-12-23T"))
+
+
+def main_day(timestamp):
+    import main
+    return main.datetime.fromtimestamp(timestamp).strftime("%Y%m%d")
 
 
 class CatchUpTest(unittest.TestCase):
@@ -323,7 +365,8 @@ class CatchUpTest(unittest.TestCase):
             service.processing.process_video = original
         self.assertTrue(ok)
         self.assertEqual(len(saved), 1)
-        self.assertTrue(os.path.basename(saved[0]).startswith("new.mp4_"))
+        self.assertTrue(os.path.basename(saved[0]).startswith(
+            main_day(3000) + "_new.mp4"))
         with open(saved[0], "rb") as f:
             self.assertEqual(f.read(), b"new-video")
         # Second run: nothing new to save.
@@ -355,7 +398,7 @@ class CatchUpTest(unittest.TestCase):
             service.processing.process_video = original
             service.CATCH_UP_STABLE_SECONDS = 30
         self.assertEqual(len(saved), 1)  # the old one is saved, the recent one is not
-        self.assertTrue(os.path.basename(saved[0]).startswith("old.mp4_"))
+        self.assertTrue(os.path.basename(saved[0]).startswith(main_day(3000) + "_old.mp4"))
 
     def test_concurrent_download_of_one_video_saves_it_once(self):
         import service
@@ -380,6 +423,82 @@ class CatchUpTest(unittest.TestCase):
             t.join()
         self.assertEqual(sorted(results), [False, True])
         self.assertEqual(len([f for f in os.listdir(worker.out_dir) if f.endswith(".mp4")]), 1)
+
+
+class PrintNameOnceTest(unittest.TestCase):
+    def test_a_name_written_twice_is_shortened(self):
+        import main
+        self.assertEqual(main.print_name_once("Akari_Schichtnebel_Akari_Schichtnebel"), "Akari_Schichtnebel")
+        self.assertEqual(main.print_name_once("Akari_Nahtstreifen_Test_Akari_Nahtstreifen_Test"),
+                         "Akari_Nahtstreifen_Test")
+
+    def test_other_names_are_kept(self):
+        import main
+        self.assertEqual(main.print_name_once("Bon_Bon"), "Bon_Bon")
+        self.assertEqual(main.print_name_once("Akari_Kiesel_Test"), "Akari_Kiesel_Test")
+        self.assertEqual(main.print_name_once("A_B_A_C"), "A_B_A_C")
+
+
+class MigrateNamesTest(unittest.TestCase):
+    """The one-time rename: only the app's own videos, same day numbered by time, database follows."""
+
+    PRINTER_DIR = "Migration printer"
+
+    @classmethod
+    def setUpClass(cls):
+        store.init()
+
+    def setUp(self):
+        self.folder = os.path.join(store.VIDEOS_DIR, self.PRINTER_DIR)
+        shutil.rmtree(self.folder, ignore_errors=True)
+        os.makedirs(self.folder, exist_ok=True)
+
+    def write_app_video(self, stem, when, ext=".mp4"):
+        import json
+        path = os.path.join(self.folder, stem + ext)
+        with open(path, "wb") as f:
+            f.write(stem.encode())
+        side = {"drucker": self.PRINTER_DIR, "datei": stem + ext, "pfad_am_drucker": "/x/" + stem + ext,
+                "zeit_am_drucker": when}
+        with open(os.path.join(self.folder, stem + ".json"), "w", encoding="utf-8") as f:
+            json.dump(side, f)
+        return path
+
+    def test_app_videos_are_renamed_once_and_the_database_follows(self):
+        import service
+        late = self.write_app_video("Bon_Bon_2026-12-18_20-00-00", 1766084400)
+        early = self.write_app_video("Bon_Bon_2026-12-18_09-00-00", 1766048400)
+        other = os.path.join(self.folder, "Eigene_Datei.mp4")
+        with open(other, "wb") as f:
+            f.write(b"not ours")
+        streamable = os.path.join(self.folder, "Bon_Bon_2026-12-18_09-00-00_streamable.mp4")
+        with open(streamable, "wb") as f:
+            f.write(b"converted")
+        rel_early = os.path.relpath(early, store.VIDEOS_DIR).replace("\\", "/")
+        store.upsert_video(rel_early, self.PRINTER_DIR, "Bon Bon", "completed", "2026-12-18T09:00:00", 5, None)
+
+        renamed = service.migrate_names()
+
+        self.assertEqual(renamed, 2)
+        names = sorted(os.listdir(self.folder))
+        self.assertIn("20261218_Bon_Bon.mp4", names)
+        self.assertIn("20261218_Bon_Bon.json", names)
+        self.assertIn("20261218_Bon_Bon_streamable.mp4", names)
+        self.assertIn("20261218_Bon_Bon_2.mp4", names)
+        self.assertIn("Eigene_Datei.mp4", names)  # not written by the app: untouched
+        self.assertFalse(os.path.exists(late))
+        with open(os.path.join(self.folder, "20261218_Bon_Bon.json"), encoding="utf-8") as f:
+            self.assertEqual(json.load(f)["datei"], "20261218_Bon_Bon.mp4")
+        self.assertIn(f"{self.PRINTER_DIR}/20261218_Bon_Bon.mp4", store.video_paths())
+        self.assertNotIn(rel_early, store.video_paths())
+        backups = os.listdir(os.path.join(store.DATA_DIR, "backup"))
+        self.assertTrue(any(b.startswith("app-before-names-") for b in backups))
+
+    def test_second_run_renames_nothing(self):
+        import service
+        self.write_app_video("Bon_Bon_2026-12-18_09-00-00", 1766048400)
+        service.migrate_names()
+        self.assertEqual(service.migrate_names(), 0)
 
 
 if __name__ == "__main__":

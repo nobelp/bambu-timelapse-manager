@@ -114,8 +114,14 @@ The printer card has a button "Delete saved videos from the printer". It works i
 A video is never deleted if the printer did not send a checksum when it was saved, because then its
 copy cannot be verified. Such videos stay on the printer.
 
-Saved videos are named `<print name>_<YYYY-MM-DD_HH-MM-SS>`, with the time from the printer. Existing
-files are never overwritten: a free name with `_2`, `_3` and so on is used instead.
+Saved videos are named `<YYYYMMDD>_<print name>`, for example `20261223_tapio-c500.mp4`. The day comes
+from the printer. A second video of the same print on the same day gets `_2`, `_3` and so on, in the order
+of the printer's time. The exact time is kept in the JSON file next to the video. Existing files are never
+overwritten.
+
+On start, the app renames videos it saved earlier from the previous name form (`<print name>_<date time>`)
+to the new form. It copies the database to `data/backup/` first, touches only videos that have a JSON file
+written by the app, and updates the library and the record of saved copies to the new names.
 
 With the option "Catch up missed recordings automatically" (on by default), the app checks the internal
 storage once an hour and saves finished videos it has not saved yet. It never does this during a print,

@@ -115,6 +115,34 @@ function PrinterCard({ printer, onEdit, onChanged }) {
   // Deletes from the internal storage: preview first, then the same number must be confirmed.
   const [cleanup, setCleanup] = useState(null);
   const [cleaning, setCleaning] = useState(false);
+  // One video at a time: the list comes from the same preview, each delete is confirmed and checked by the server.
+  const [oneFiles, setOneFiles] = useState(null);
+  const loadOneFiles = async () => {
+    setCleaning(true);
+    setCleanup(null);
+    try {
+      const preview = await api.get(`/api/printers/${printer.id}/internal-delete`);
+      setOneFiles(preview.files || []);
+    } catch (err) {
+      setCleanup({ kind: 'error', message: t('internalDeleteFailed') });
+    } finally {
+      setCleaning(false);
+    }
+  };
+  const deleteOne = async (file) => {
+    if (!window.confirm(t('internalDeleteOneConfirm', { name: file.name }))) return;
+    setCleaning(true);
+    try {
+      await api.post(`/api/printers/${printer.id}/internal-delete-one`, { path: file.path, count: 1 });
+      setCleanup({ kind: 'done', deleted: [file.name], errors: [] });
+      setOneFiles((list) => (list || []).filter((f) => f.path !== file.path));
+    } catch (err) {
+      setCleanup({ kind: 'error', message: t('internalDeleteFailed') });
+    } finally {
+      setCleaning(false);
+      onChanged();
+    }
+  };
   const internalDelete = async () => {
     setCleaning(true);
     setCleanup(null);
@@ -249,6 +277,21 @@ function PrinterCard({ printer, onEdit, onChanged }) {
         <button type="button" className="btn btn-outline" onClick={internalDelete} disabled={cleaning}>
           {cleaning ? t('testing') : t('internalDeleteButton')}
         </button>
+        <button type="button" className="btn btn-outline" onClick={loadOneFiles} disabled={cleaning}>
+          {t('internalDeleteOneButton')}
+        </button>
+        {oneFiles && (
+          <ul>
+            {oneFiles.map((f) => (
+              <li key={f.path}>
+                {f.name}{' '}
+                <button type="button" className="btn btn-outline" onClick={() => deleteOne(f)} disabled={cleaning}>
+                  {t('internalDeleteOneButton')}
+                </button>
+              </li>
+            ))}
+          </ul>
+        )}
         <button type="button" className="btn btn-outline" onClick={test} disabled={testing}>
           {testing ? t('testing') : t('testAll')}
         </button>

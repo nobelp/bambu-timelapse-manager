@@ -349,6 +349,30 @@ def get_video(video_id):
     return dict(row) if row else None
 
 
+def backup_db(dest):
+    """Copy the whole database to dest (SQLite backup API). Raises if that fails."""
+    os.makedirs(os.path.dirname(dest), exist_ok=True)
+    src = sqlite3.connect(DB_PATH, timeout=15)
+    try:
+        out = sqlite3.connect(dest)
+        try:
+            src.backup(out)
+        finally:
+            out.close()
+    finally:
+        src.close()
+
+
+def move_video_files(moves):
+    """Follow renamed files in the database. moves: (old absolute path, new absolute path)."""
+    with db() as conn:
+        for old, new in moves:
+            rel_old = os.path.relpath(old, VIDEOS_DIR).replace("\\", "/")
+            rel_new = os.path.relpath(new, VIDEOS_DIR).replace("\\", "/")
+            conn.execute("UPDATE videos SET path = ? WHERE path = ?", (rel_new, rel_old))
+            conn.execute("UPDATE printer_copies SET local_path = ? WHERE local_path = ?", (new, old))
+
+
 def delete_video(video_id):
     with db() as conn:
         conn.execute("DELETE FROM videos WHERE id = ?", (video_id,))

@@ -125,8 +125,62 @@ def preview(printer_name, ip, access_code, timeout=10):
     return {
         "count": len(deletable),
         "names": [e["name"] for e in deletable],
+        "files": [{"name": e["name"], "path": e["path"]} for e in deletable],
         "skipped": skipped,
     }
+
+
+class NotDeletable(Exception):
+    """The one file asked for may not be deleted. reason is an identifier from REASONS."""
+
+    def __init__(self, reason, name=""):
+        super().__init__(REASONS.get(reason, reason))
+        self.reason = reason
+        self.name = name
+
+
+def delete_one(printer_name, ip, access_code, printer_path, timeout=10):
+    """Deletes exactly one file, the one with printer_path, after the same checks as the batch.
+
+    The file must be listed on the printer right now and have a verified saved copy.
+    The copy is checked again just before the delete. After the delete the listing is
+    read again: the file must be gone and every other file must still be there.
+
+    Returns {"deleted": name, "errors": []}. Raises NotDeletable before anything is
+    deleted if the file is not eligible. Nothing else is ever deleted here.
+    """
+    if not printer_path:
+        raise NotDeletable("refused")
+    with printer_lock(printer_name), PrinterTunnel(ip, access_code, timeout=timeout) as tunnel:
+        listed = _listing(tunnel)
+        matches = [f for f in listed if f.get("path") == printer_path]
+        if len(matches) != 1:
+            raise NotDeletable("no_copy")
+        entry = matches[0]
+        local, reason = _copy_check(printer_name, entry)
+        if not local:
+            raise NotDeletable(reason, entry.get("name", ""))
+        others = {f.get("path") for f in listed if f.get("path") and f.get("path") != printer_path}
+        try:
+            tunnel.delete(printer_path)
+        except TunnelError as e:
+            log.warning("[%s] delete of %s refused: %s", printer_name, entry.get("name"), e)
+            raise NotDeletable("refused", entry.get("name", ""))
+        except (OSError, EOFError, ValueError) as e:
+            log.warning("[%s] connection problem during delete: %s", printer_name, e)
+            raise NotDeletable("connection", entry.get("name", ""))
+        try:
+            after = {f.get("path") for f in _listing(tunnel) if f.get("path")}
+        except (OSError, EOFError, ValueError, TunnelError) as e:
+            log.warning("[%s] listing after delete failed: %s", printer_name, e)
+            raise NotDeletable("connection", entry.get("name", ""))
+    if printer_path in after:
+        raise NotDeletable("still_listed", entry.get("name", ""))
+    if others - after:
+        log.error("[%s] other file(s) are gone after deleting one file", printer_name)
+        raise NotDeletable("unexpected_loss", entry.get("name", ""))
+    log.info("[%s] deleted one file from the internal storage", printer_name)
+    return {"deleted": entry.get("name", ""), "errors": []}
 
 
 def delete_verified(printer_name, ip, access_code, expected_count, timeout=10):

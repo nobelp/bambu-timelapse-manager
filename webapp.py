@@ -41,6 +41,12 @@ async def lifespan(app):
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s",
                         datefmt="%Y-%m-%d %H:%M:%S")
     store.init()
+    try:
+        renamed = service.migrate_names()
+        if renamed:
+            logging.getLogger("timelapse.service").info("renamed %d saved video(s) to the new names", renamed)
+    except Exception:
+        logging.getLogger("timelapse.service").exception("renaming the saved videos stopped; nothing else changed")
     service.capture_activity()
     service.remove_leftovers()
     threading.Thread(target=service.sync_library, daemon=True).start()
@@ -341,6 +347,25 @@ def internal_delete_run(printer_id: int, body: InternalDeleteBody, _=Depends(cur
     return result
 
 
+class InternalDeleteOneBody(BaseModel):
+    path: str
+    count: int
+
+
+@app.post("/api/printers/{printer_id}/internal-delete-one")
+def internal_delete_one_run(printer_id: int, body: InternalDeleteOneBody, _=Depends(current_user)):
+    """Delete exactly one verified file, named by its path on the printer. count must be 1."""
+    if body.count != 1 or not body.path.strip():
+        raise HTTPException(400, "Genau ein Video muss bestätigt werden.")
+    row = get_printer_or_404(printer_id)
+    try:
+        return internal_delete.delete_one(row["name"], row["ip"], row["access_code"], body.path)
+    except internal_delete.NotDeletable as e:
+        raise HTTPException(409, {"reason": e.reason, "name": e.name})
+    except (OSError, EOFError, ValueError, TunnelError) as e:
+        raise HTTPException(502, f"The printer could not be read: {e}")
+
+
 # --- videos ------------------------------------------------------------------
 
 def video_filters(q: str = "", printer: str = "", result: str = "",
@@ -475,7 +500,7 @@ def get_settings(_=Depends(current_user)):
 
 
 @app.put("/api/settings")
-def put_settings(changes: dict, _=Depends(current_user)):
+def put_settings(changes: dict, user=Depends(current_user)):
     cleaned = clean_settings(changes)
     # The token is never sent to the browser, so an empty one means "keep the saved token".
     if not cleaned.get("telegram_bot_token"):
@@ -483,11 +508,20 @@ def put_settings(changes: dict, _=Depends(current_user)):
     if changes.get("telegram_bot_token_clear"):
         cleaned["telegram_bot_token"] = ""
     before = store.get_settings()
-    store.update_settings(cleaned)
-    changed = [k for k, v in cleaned.items() if before[k] != v]
-    if changed:
-        log.info("options changed: %s", ", ".join(
-            k if k in store.SECRET_SETTINGS else f"{k} = {cleaned[k]}" for k in changed))
+    # Only values that really change are saved, so an old open page cannot switch others back.
+    cleaned = {k: v for k, v in cleaned.items() if before.get(k) != v}
+    # Turning on deletion from the printer needs an explicit confirmation.
+    if cleaned.get("delete_from_printer") and not before.get("delete_from_printer"):
+        if not changes.get("confirm_delete_from_printer"):
+            raise HTTPException(409, "Löschen vom Drucker einschalten braucht eine Bestätigung.")
+    if cleaned:
+        store.update_settings(cleaned)
+        who = user.get("username", "angemeldet") if isinstance(user, dict) else "angemeldet"
+        for k, v in cleaned.items():
+            if k in store.SECRET_SETTINGS:
+                log.info("Einstellung geändert: %s (Benutzer %s)", k, who)
+            else:
+                log.info("Einstellung geändert: %s: %s -> %s (Benutzer %s)", k, before.get(k), v, who)
     return public_settings()
 
 

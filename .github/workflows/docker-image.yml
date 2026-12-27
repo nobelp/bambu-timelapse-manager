@@ -1,13 +1,8 @@
 name: Docker image
 
-# Builds the image and publishes it to the GitHub Container Registry:
-#   ghcr.io/<owner>/<repository>:latest   on every push to main
-#   ghcr.io/<owner>/<repository>:1.2.3    when a tag v1.2.3 is pushed
+# Builds the image and publishes it to the GitHub Container Registry.
+# Only started by hand (Actions > Docker image > Run workflow).
 on:
-  push:
-    branches: [main]
-    tags: ["v*"]
-  pull_request:
   workflow_dispatch:
 
 permissions:
