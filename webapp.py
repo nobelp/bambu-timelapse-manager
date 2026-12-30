@@ -20,8 +20,10 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from starlette.background import BackgroundTask
 
+import internal_delete
 import service
 import store
+from tunnel_client import TunnelError
 
 log = logging.getLogger("timelapse.web")
 
@@ -39,6 +41,12 @@ async def lifespan(app):
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s",
                         datefmt="%Y-%m-%d %H:%M:%S")
     store.init()
+    try:
+        renamed = service.migrate_names()
+        if renamed:
+            logging.getLogger("timelapse.service").info("renamed %d saved video(s) to the new names", renamed)
+    except Exception:
+        logging.getLogger("timelapse.service").exception("renaming the saved videos stopped; nothing else changed")
     service.capture_activity()
     service.remove_leftovers()
     threading.Thread(target=service.sync_library, daemon=True).start()
@@ -65,9 +73,11 @@ def user_or_setup(request: Request):
     return None
 
 
-def start_session(response: Response, user_id):
+def start_session(response: Response, user_id, request: Request):
+    # Behind an HTTPS proxy the request arrives as http inside; uvicorn then sets the scheme
+    # from X-Forwarded-Proto (see Dockerfile), so the cookie is marked Secure there.
     response.set_cookie(COOKIE, store.create_session(user_id), httponly=True,
-                        samesite="lax", max_age=30 * 86400)
+                        samesite="lax", max_age=30 * 86400, secure=request.url.scheme == "https")
 
 
 def config_printers():
@@ -168,7 +178,7 @@ def setup_defaults():
 
 
 @app.post("/api/setup")
-def setup(body: SetupBody, response: Response):
+def setup(body: SetupBody, response: Response, request: Request):
     if store.has_user():
         raise HTTPException(409, "Setup is already done")
     if len(body.password) < 8:
@@ -185,18 +195,18 @@ def setup(body: SetupBody, response: Response):
             continue
         printer_id = store.add_printer(p.name.strip(), p.ip.strip(), code, from_file.get("serial"), p.model)
         manager.start_printer(store.get_printer(printer_id))
-    start_session(response, user_id)
+    start_session(response, user_id, request)
     log.info("setup finished: user '%s', %d printers", body.username.strip(), len(body.printers))
     return {"ok": True}
 
 
 @app.post("/api/login")
-def login(body: Credentials, response: Response):
+def login(body: Credentials, response: Response, request: Request):
     user_id = store.check_login(body.username.strip(), body.password)
     if not user_id:
         time.sleep(0.7)  # slows down password guessing
         raise HTTPException(401, "Wrong user name or password")
-    start_session(response, user_id)
+    start_session(response, user_id, request)
     return {"ok": True}
 
 
@@ -213,11 +223,11 @@ class PasswordChange(BaseModel):
 
 
 @app.post("/api/account/password")
-def change_password(body: PasswordChange, response: Response, user=Depends(current_user)):
+def change_password(body: PasswordChange, response: Response, request: Request, user=Depends(current_user)):
     if not store.check_login(user["username"], body.current):
         raise HTTPException(422, "The current password is wrong")
     store.set_password(user["id"], body.new)
-    start_session(response, user["id"])
+    start_session(response, user["id"], request)
     return {"ok": True}
 
 
@@ -308,6 +318,52 @@ def import_printer_videos(printer_id: int, _=Depends(current_user)):
     if not manager.import_all(row):
         raise HTTPException(409, "An import is already running for this printer")
     return {"ok": True}
+
+
+class InternalDeleteBody(BaseModel):
+    count: int
+
+
+@app.get("/api/printers/{printer_id}/internal-delete")
+def internal_delete_preview(printer_id: int, _=Depends(current_user)):
+    """What could be deleted from the printer's internal storage. Deletes nothing."""
+    row = get_printer_or_404(printer_id)
+    try:
+        return internal_delete.preview(row["name"], row["ip"], row["access_code"])
+    except (OSError, EOFError, ValueError, TunnelError) as e:
+        raise HTTPException(502, f"The printer could not be read: {e}")
+
+
+@app.post("/api/printers/{printer_id}/internal-delete")
+def internal_delete_run(printer_id: int, body: InternalDeleteBody, _=Depends(current_user)):
+    """Delete the verified files. body.count must match the current preview."""
+    row = get_printer_or_404(printer_id)
+    try:
+        result = internal_delete.delete_verified(row["name"], row["ip"], row["access_code"], body.count)
+    except internal_delete.CountChanged as e:
+        raise HTTPException(409, str(e))
+    except (OSError, EOFError, ValueError, TunnelError) as e:
+        raise HTTPException(502, f"The printer could not be read: {e}")
+    return result
+
+
+class InternalDeleteOneBody(BaseModel):
+    path: str
+    count: int
+
+
+@app.post("/api/printers/{printer_id}/internal-delete-one")
+def internal_delete_one_run(printer_id: int, body: InternalDeleteOneBody, _=Depends(current_user)):
+    """Delete exactly one verified file, named by its path on the printer. count must be 1."""
+    if body.count != 1 or not body.path.strip():
+        raise HTTPException(400, "Genau ein Video muss bestätigt werden.")
+    row = get_printer_or_404(printer_id)
+    try:
+        return internal_delete.delete_one(row["name"], row["ip"], row["access_code"], body.path)
+    except internal_delete.NotDeletable as e:
+        raise HTTPException(409, {"reason": e.reason, "name": e.name})
+    except (OSError, EOFError, ValueError, TunnelError) as e:
+        raise HTTPException(502, f"The printer could not be read: {e}")
 
 
 # --- videos ------------------------------------------------------------------
@@ -444,7 +500,7 @@ def get_settings(_=Depends(current_user)):
 
 
 @app.put("/api/settings")
-def put_settings(changes: dict, _=Depends(current_user)):
+def put_settings(changes: dict, user=Depends(current_user)):
     cleaned = clean_settings(changes)
     # The token is never sent to the browser, so an empty one means "keep the saved token".
     if not cleaned.get("telegram_bot_token"):
@@ -452,11 +508,20 @@ def put_settings(changes: dict, _=Depends(current_user)):
     if changes.get("telegram_bot_token_clear"):
         cleaned["telegram_bot_token"] = ""
     before = store.get_settings()
-    store.update_settings(cleaned)
-    changed = [k for k, v in cleaned.items() if before[k] != v]
-    if changed:
-        log.info("options changed: %s", ", ".join(
-            k if k in store.SECRET_SETTINGS else f"{k} = {cleaned[k]}" for k in changed))
+    # Only values that really change are saved, so an old open page cannot switch others back.
+    cleaned = {k: v for k, v in cleaned.items() if before.get(k) != v}
+    # Turning on deletion from the printer needs an explicit confirmation.
+    if cleaned.get("delete_from_printer") and not before.get("delete_from_printer"):
+        if not changes.get("confirm_delete_from_printer"):
+            raise HTTPException(409, "Löschen vom Drucker einschalten braucht eine Bestätigung.")
+    if cleaned:
+        store.update_settings(cleaned)
+        who = user.get("username", "angemeldet") if isinstance(user, dict) else "angemeldet"
+        for k, v in cleaned.items():
+            if k in store.SECRET_SETTINGS:
+                log.info("Einstellung geändert: %s (Benutzer %s)", k, who)
+            else:
+                log.info("Einstellung geändert: %s: %s -> %s (Benutzer %s)", k, before.get(k), v, who)
     return public_settings()
 
 

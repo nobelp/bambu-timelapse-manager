@@ -46,6 +46,11 @@ class RemoteFile:
     # Set for a file on the printer's internal storage, which is reached over
     # the file channel (tunnel_client) and not over FTPS.
     path: str = ""
+    # Print data from the printer (internal storage only; "" or 0 when unknown).
+    model_name: str = ""
+    time: int = 0
+    duration_ms: int = 0
+    storage: str = ""
 
     @property
     def stem(self):

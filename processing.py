@@ -154,8 +154,8 @@ def process_video(path, converted_path, args, config, caption):
     if not args.no_make_streamable:
         if convert(path, converted_path, speed=args.speed,
                    upscale=args.upscale, no_gpu=args.no_gpu):
-            if os.path.abspath(path) != os.path.abspath(converted_path):
-                os.remove(path)
+            # The original stays: it is the saved copy that the app checks against the printer,
+            # and "Originaldateien bleiben erhalten" is the rule of this app.
             path = converted_path
 
     if upload_to_telegram(config, path, caption) and not args.keep_after_upload:

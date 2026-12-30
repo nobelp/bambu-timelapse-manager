@@ -25,8 +25,10 @@ MTYPE_RPC = 12289
 MTYPE_SETUP = 12291
 
 CMD_LIST = 1
+CMD_DELETE = 3
 CMD_DOWNLOAD = 4
 RESULT_MORE = 1          # more frames of the same reply follow
+RESULT_DELETE_OK = (0, 1, 19)  # 19: done, the printer reports no further result
 MAX_FRAME = 16 * 1024 * 1024
 
 INTERNAL = "internal"
@@ -140,8 +142,25 @@ class PrinterTunnel:
         files = (reply.get("reply") or {}).get("file_lists") or []
         return [f for f in files if isinstance(f, dict) and f.get("name") and f.get("path")]
 
+    def delete(self, path):
+        """Delete one file on the printer by its absolute path. Raises if the printer refuses.
+
+        Only paths from a fresh list_files() call should be passed in.
+        """
+        if not path.startswith("/"):
+            raise TunnelError(f"refusing to delete a relative path: {path}")
+        reply = self.request(CMD_DELETE, {"paths": [path]})
+        if reply.get("result") not in RESULT_DELETE_OK:
+            raise TunnelError(f"the printer refused to delete {path} (result {reply.get('result')})")
+
     def download(self, path, dest_path, expected_size=None):
-        """Download one file and verify it against the printer's MD5. Raises on any problem."""
+        """Download one file and verify it. Returns (MD5 of the copy, MD5 the printer sent or "").
+
+        The printer's MD5 is "" when it did not send one; such a copy is never deleted from
+        the printer later. Never overwrites an existing file. Raises on any problem.
+        """
+        if os.path.exists(dest_path):
+            raise TunnelError(f"refusing to overwrite {dest_path}")
         part_path = dest_path + ".part"
         digest = hashlib.md5()
         try:
@@ -158,9 +177,11 @@ class PrinterTunnel:
             wanted = info.get("total", expected_size)
             if wanted is not None and size != wanted:
                 raise TunnelError(f"incomplete download of {path}: got {size} of {wanted} bytes")
-            if info.get("file_md5") and info["file_md5"].lower() != digest.hexdigest():
+            printer_md5 = (info.get("file_md5") or "").lower()
+            if printer_md5 and printer_md5 != digest.hexdigest():
                 raise TunnelError(f"the downloaded copy of {path} does not match the printer's checksum")
             os.replace(part_path, dest_path)
+            return digest.hexdigest(), printer_md5
         except BaseException:
             if os.path.exists(part_path):
                 os.remove(part_path)

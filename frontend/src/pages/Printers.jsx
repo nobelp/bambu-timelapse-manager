@@ -112,6 +112,62 @@ function PrinterCard({ printer, onEdit, onChanged }) {
     }
   };
 
+  // Deletes from the internal storage: preview first, then the same number must be confirmed.
+  const [cleanup, setCleanup] = useState(null);
+  const [cleaning, setCleaning] = useState(false);
+  // One video at a time: the list comes from the same preview, each delete is confirmed and checked by the server.
+  const [oneFiles, setOneFiles] = useState(null);
+  const loadOneFiles = async () => {
+    setCleaning(true);
+    setCleanup(null);
+    try {
+      const preview = await api.get(`/api/printers/${printer.id}/internal-delete`);
+      setOneFiles(preview.files || []);
+    } catch (err) {
+      setCleanup({ kind: 'error', message: t('internalDeleteFailed') });
+    } finally {
+      setCleaning(false);
+    }
+  };
+  const deleteOne = async (file) => {
+    if (!window.confirm(t('internalDeleteOneConfirm', { name: file.name }))) return;
+    setCleaning(true);
+    try {
+      await api.post(`/api/printers/${printer.id}/internal-delete-one`, { path: file.path, count: 1 });
+      setCleanup({ kind: 'done', deleted: [file.name], errors: [] });
+      setOneFiles((list) => (list || []).filter((f) => f.path !== file.path));
+    } catch (err) {
+      setCleanup({ kind: 'error', message: t('internalDeleteFailed') });
+    } finally {
+      setCleaning(false);
+      onChanged();
+    }
+  };
+  const internalDelete = async () => {
+    setCleaning(true);
+    setCleanup(null);
+    try {
+      const preview = await api.get(`/api/printers/${printer.id}/internal-delete`);
+      if (preview.count === 0) {
+        setCleanup({ kind: 'none', skipped: preview.skipped });
+        return;
+      }
+      const names = preview.names.slice(0, 10).join('\n');
+      const more = preview.names.length > 10 ? `\n… ${preview.names.length - 10}` : '';
+      if (!window.confirm(`${t('internalDeleteConfirm', { n: preview.count })}\n\n${names}${more}`)) {
+        setCleanup({ kind: 'cancelled' });
+        return;
+      }
+      const result = await api.post(`/api/printers/${printer.id}/internal-delete`, { count: preview.count });
+      setCleanup({ kind: 'done', ...result });
+    } catch (err) {
+      setCleanup({ kind: 'error', message: err.status === 409 ? t('internalDeleteChanged') : t('internalDeleteFailed') });
+    } finally {
+      setCleaning(false);
+      onChanged();
+    }
+  };
+
   const remove = async () => {
     if (!window.confirm(t('removePrinterConfirm', { name: printer.name }))) return;
     await api.del(`/api/printers/${printer.id}`);
@@ -188,6 +244,25 @@ function PrinterCard({ printer, onEdit, onChanged }) {
         </div>
       </dl>
 
+      {cleanup && (
+        <div className="stack-sm">
+          {cleanup.kind === 'none' && <Notice tone="info">{t('internalDeleteNone')}</Notice>}
+          {cleanup.kind === 'cancelled' && <Notice tone="info">{t('internalDeleteCancelled')}</Notice>}
+          {cleanup.kind === 'error' && <Notice>{cleanup.message}</Notice>}
+          {cleanup.kind === 'done' && (
+            <>
+              <Notice tone="info">{t('internalDeleteDone', { n: cleanup.deleted.length })}</Notice>
+              {cleanup.errors.length > 0 && (
+                <Notice>
+                  {t('internalDeleteErrors')}
+                  <ul>{cleanup.errors.map((e) => <li key={e.name}>{e.name}: {t('internalReason_' + e.reason)}</li>)}</ul>
+                </Notice>
+              )}
+            </>
+          )}
+        </div>
+      )}
+
       {/* The explanations are already shown above, from the printer's live status. */}
       <ProbeResult probe={probe} compact />
 
@@ -198,6 +273,24 @@ function PrinterCard({ printer, onEdit, onChanged }) {
           <button type="button" className="btn btn-accent" onClick={importAll}>
             {t('importOld', { n: onPrinter })}
           </button>
+        )}
+        <button type="button" className="btn btn-outline" onClick={internalDelete} disabled={cleaning}>
+          {cleaning ? t('testing') : t('internalDeleteButton')}
+        </button>
+        <button type="button" className="btn btn-outline" onClick={loadOneFiles} disabled={cleaning}>
+          {t('internalDeleteOneButton')}
+        </button>
+        {oneFiles && (
+          <ul>
+            {oneFiles.map((f) => (
+              <li key={f.path}>
+                {f.name}{' '}
+                <button type="button" className="btn btn-outline" onClick={() => deleteOne(f)} disabled={cleaning}>
+                  {t('internalDeleteOneButton')}
+                </button>
+              </li>
+            ))}
+          </ul>
         )}
         <button type="button" className="btn btn-outline" onClick={test} disabled={testing}>
           {testing ? t('testing') : t('testAll')}

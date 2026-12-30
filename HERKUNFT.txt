@@ -1,0 +1,7 @@
+Quelle: https://github.com/zachi40/bambu-timelapse-manager
+Commit: b50ebdf10a4eae41a5862478a0fea6887139d713 (26.11.2026)
+Lizenz: MIT, siehe LICENSE
+Kopiert am 23.12.2026 als Ausgangspunkt. Geändert: Zugriff auf den internen Speicher
+(Port 6000), Löschen auf dem internen Speicher mit Prüfung, einheitliche Namen,
+Anzeige in Deutsch als Standard, Docker-Stack. Die Änderungen stehen in der Git-Historie.
+Lizenz und Urheberhinweis des Originals bleiben erhalten.

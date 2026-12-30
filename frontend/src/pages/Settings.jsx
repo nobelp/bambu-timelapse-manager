@@ -7,12 +7,20 @@ import { desktopEnabled, desktopSupported, setDesktopEnabled } from '../Notifica
 /** The three main options of the watcher; also used by the setup wizard. */
 export function WatchToggles({ settings, set }) {
   const { t } = usePrefs();
+  // Turning deletion on needs a confirmation; the server checks the same flag.
+  const setDelete = (value) => {
+    if (value && !window.confirm(t('optDeleteConfirm'))) return;
+    if (value) set('confirm_delete_from_printer')(true);
+    set('delete_from_printer')(value);
+  };
   return (
     <>
       <Toggle checked={settings.save_all_events} onChange={set('save_all_events')}
         label={t('optSaveAll')} hint={t('optSaveAllHint')} flag="--save-all-events" />
-      <Toggle checked={settings.delete_from_printer} onChange={set('delete_from_printer')}
+      <Toggle checked={settings.delete_from_printer} onChange={setDelete}
         label={t('optDelete')} hint={t('optDeleteHint')} flag="off = --do-not-delete" />
+      <Toggle checked={settings.catch_up} onChange={set('catch_up')}
+        label={t('optCatchUp')} hint={t('optCatchUpHint')} />
       <Toggle checked={settings.convert} onChange={set('convert')}
         label={t('optConvert')} hint={t('optConvertHint')} flag="off = --no-make-streamable" />
     </>
